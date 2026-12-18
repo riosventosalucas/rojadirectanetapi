@@ -33,7 +33,11 @@ function queries(execute, isMysql) {
         "SELECT body,rev FROM data WHERE id=1" +
           (lock && isMysql ? " FOR UPDATE" : ""),
       );
-      return { data: JSON.parse(row.body), rev: row.rev };
+      const data = JSON.parse(row.body);
+      // Una afiliación de perfil anterior no prueba quién jugó para cada lado.
+      for (const p of data.players) delete p.team;
+      for (const m of data.matches) m.lineup ??= {};
+      return { data, rev: row.rev };
     },
     async save(data) {
       await this.run(

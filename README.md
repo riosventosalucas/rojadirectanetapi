@@ -122,16 +122,22 @@ Abrí [la aplicación](http://localhost:5173). Vite reenvía las llamadas a la A
 
 1. Elegí **Ingresar → Configurar primer administrador**. Copiá el código privado de `backend/setup.secret` en desarrollo o de `/data/setup.secret` en Docker, ingresá correo y contraseña. En el paso siguiente, completá nombre y apellido. El código se elimina al crear el primer administrador.
 2. Solo si arrancaste con la demo, antes de cargar partidos reales usá **Mi cuenta → Borrar datos de ejemplo y reiniciar grupo**. Esto elimina todos los equipos, competencias y partidos, incluidos los que hayas agregado. Conserva las cuentas reales sin equipo asignado. La opción solo existe mientras el grupo tiene datos de ejemplo.
-3. En **Equipos** agregá equipos y jugadores. También podés crear usuarios desde **Mi cuenta** y otorgarles rol de administrador. Quienes se registren por su cuenta entran como jugadores sin equipo. Tocá su nombre en **Equipos** para asignarlos.
+3. En **Equipos** agregá equipos y jugadores. También podés crear usuarios desde **Mi cuenta** y otorgarles rol de administrador. Los jugadores no pertenecen a un equipo fijo.
 4. En **Competencias** agregá ligas o torneos y elegí sus equipos. Programá los cruces manualmente en **Nuevo partido**, con jornada o fase opcional. La clasificación suma 3 puntos por victoria, 1 por empate y desempata por diferencia de gol. No se generan llaves automáticas.
 5. Compartí el enlace del partido. En **Confirmar asistencia** se ingresa el correo registrado y se elige ir o cancelar. Podés probar con `p8@example.com` en el partido inicial. La cuota se calcula en pesos argentinos con hasta dos decimales. El grupo se actualiza cada 15 segundos.
 6. En el detalle del partido revisá los presentes antes de cargar el resultado. Los goles y pases de gol individuales son opcionales. Las presencias cuentan partidos finalizados.
+
+## Equipos por partido
+
+Creá un partido sin plantel previo. Los nombres predeterminados son **Equipo 1** y **Equipo 2**. Podés personalizarlos al crear el partido o después en **Ver detalle → Armar equipos**. Cada jugador confirma asistencia y el administrador elige 1, 2 o – (sin asignar). Cuando alguien se baja, se libera su lugar y se borra su asignación para ese partido. Las estadísticas siguen vinculadas al jugador. No se deducen las alineaciones anteriores a partir de los equipos de los perfiles.
+
+Los partidos simultáneos tienen cupos, listas, costos, equipos y resultados independientes. Para que el resultado cuente en la tabla de una competencia, seleccioná en **Armar equipos** los dos equipos registrados que disputan ese encuentro.
 
 ## Perfiles y permisos
 
 En **Mi cuenta → Editar mi perfil** cada integrante puede actualizar nombre y apellido. En **Cambiar contraseña** debe ingresar su clave actual. El cambio cierra sus otras sesiones.
 
-En **Mi cuenta → Usuarios y roles** los administradores pueden buscar por nombre o por el identificador corto del perfil, cambiar el equipo y el rol, deshabilitar o reactivar una cuenta y establecer una contraseña temporal. El titular debe cambiarla al ingresar. Comunicá la clave temporal en privado. Los correos quedan fuera del listado. Una cuenta pendiente completa su nombre al ingresar.
+En **Mi cuenta → Usuarios y roles** los administradores pueden buscar por nombre o por el identificador corto del perfil, cambiar el rol, deshabilitar o reactivar una cuenta y establecer una contraseña temporal. El titular debe cambiarla al ingresar. Comunicá la clave temporal en privado. Los correos quedan fuera del listado. Una cuenta pendiente completa su nombre al ingresar.
 
 Los cambios de rol cierran las sesiones afectadas. Una cuenta deshabilitada no puede iniciar sesión ni responder por correo. Sus estadísticas y asistencias históricas se conservan. Ningún administrador puede deshabilitarse ni quitarse el rol a sí mismo.
 

@@ -72,7 +72,16 @@ export async function setupPush(
   return async function notify(match) {
     const payload = JSON.stringify({
       id: match.id,
-      body: "Hay un nuevo partido en Roja Directa NET.",
+      body:
+        "Hay un nuevo partido en Roja Directa NET." +
+        (match.place
+          ? " " +
+            match.place +
+            " · " +
+            match.date.split("-").reverse().join("/") +
+            " · " +
+            match.time
+          : ""),
     });
     const list = await db.all("SELECT endpoint,auth,p256dh FROM subscriptions");
     for (let i = 0; i < list.length; i += 10) {
@@ -85,7 +94,8 @@ export async function setupPush(
               timeout: 10000,
             });
           } catch (err) {
-            if ([404, 410].includes(err.statusCode)) await remove(endpoint, auth);
+            if ([404, 410].includes(err.statusCode))
+              await remove(endpoint, auth);
             else
               console.warn(
                 "No se entregó un aviso push",

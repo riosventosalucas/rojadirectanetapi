@@ -154,6 +154,7 @@ app.get("/api/state", async (req, res) => {
     rev,
     setup: await setup(db),
     accountManagement: true,
+    matchLineups: true,
     me: u
       ? {
           needsProfile: !!u.needsProfile,
@@ -165,7 +166,7 @@ app.get("/api/state", async (req, res) => {
     users:
       u?.admin && !u.needsProfile && !u.must_change
         ? await db.all(
-            "SELECT u.pid,u.admin,u.hash IS NOT NULL AS active,COALESCE(f.disabled,0) AS disabled,p.team AS pendingTeam FROM users u LEFT JOIN account_flags f ON u.pid=f.pid LEFT JOIN pending p ON u.pid=p.pid",
+            "SELECT u.pid,u.admin,u.hash IS NOT NULL AS active,COALESCE(f.disabled,0) AS disabled FROM users u LEFT JOIN account_flags f ON u.pid=f.pid",
           )
         : [],
   });
@@ -179,10 +180,10 @@ app.post(
   "/api/auth",
   rateLimit({ windowMs: 60000, limit: 15 }),
   async (req, res) => {
-    const { mode, password, code, team = "", role } = req.body,
+    const { mode, password, code, role } = req.body,
       email = mail(req.body.email);
     const sessionToken = await db.transaction(async (tx) => {
-      const { data } = await tx.state(true);
+      await tx.state(true);
       const u = await user(tx, email);
       validatePassword(password);
       if (mode === "login") {
@@ -202,9 +203,6 @@ app.post(
         if (mode === "create") await requireAdmin(tx, req);
         check(!u, "Ese email ya está registrado");
 
-        check(
-          !team || (mode === "create" && data.teams.some((t) => t.id === team)),
-        );
         const pid = token();
         const isAdmin =
           mode === "setup" || (mode === "create" && role === "admin");
@@ -215,7 +213,7 @@ app.post(
           hashPassword(password),
           Number(isAdmin),
         );
-        await tx.run("INSERT INTO pending VALUES(?,?)", pid, team);
+        await tx.run("INSERT INTO pending VALUES(?,?)", pid, "");
       }
       if (mode !== "create") return session(tx, res, email, req.fromPages);
     });
@@ -237,13 +235,9 @@ app.post("/api/profile", async (req, res) => {
       profile = await tx.get("SELECT team FROM pending WHERE pid=?", id);
     check(profile, "El perfil ya está completo", 409);
     const name = fullName(req.body);
-    const team = data.teams.some((t) => t.id === profile.team)
-      ? profile.team
-      : "";
     data.players.push({
       id,
       name,
-      team,
       firstName: req.body.firstName.trim(),
       lastName: req.body.lastName.trim(),
     });
@@ -317,7 +311,7 @@ app.put("/api/users/:pid", passwordLimit, async (req, res) => {
       id,
     );
     check(target, "Cuenta inexistente", 404);
-    const { team, role, disabled, password } = req.body;
+    const { role, disabled, password } = req.body;
     let mustChange = Number(target.must_change || 0);
     if (password !== undefined) {
       check(id !== actor.pid, "Cambiá tu contraseña desde Mi cuenta");
@@ -342,17 +336,12 @@ app.put("/api/users/:pid", passwordLimit, async (req, res) => {
         "No podés quitarte el rol de administrador ni deshabilitar tu cuenta",
         403,
       );
-      check(
-        team === "" || data.teams.some((t) => t.id === team),
-        "Equipo inexistente",
-      );
       const p = data.players.find((p) => p.id === id);
       if (p) {
         p.name = fullName(req.body);
         p.firstName = req.body.firstName.trim();
         p.lastName = req.body.lastName.trim();
-        p.team = team;
-      } else await tx.run("UPDATE pending SET team=? WHERE pid=?", team, id);
+      }
       await tx.run("UPDATE users SET admin=? WHERE pid=?", Number(isAdmin), id);
       if (disabled || isAdmin !== !!target.admin)
         await tx.run("DELETE FROM sessions WHERE email=?", target.email);
@@ -396,6 +385,10 @@ app.post("/api/attendance", async (req, res) => {
     else set.delete(u.pid);
     check(set.size <= m.limit, "Ya se completó el cupo");
     m.attendees = [...set];
+    if (!going && m.lineup?.[u.pid]) {
+      delete m.lineup[u.pid];
+      m.lineupVersion = (m.lineupVersion || 0) + 1;
+    }
     await tx.save(data);
   });
   res.json({});
@@ -425,7 +418,7 @@ function validate(d, data) {
         data.players.some((old) => old.id === p.id && old.name === p.name),
       "Ingresá nombre y apellido",
     );
-    check(!p.team || T.has(p.team), "Hay jugadores en ese equipo");
+    delete p.team;
   }
   for (const t of teams)
     check(/^#[0-9a-f]{6}$/i.test(t.color) && [0, 1, 2, 3].includes(t.style));
@@ -438,16 +431,44 @@ function validate(d, data) {
     );
   const num = (n) => Number.isSafeInteger(n) && n >= 0 && n <= 1e9;
   for (const m of matches) {
+    const openSides = m.home === "sideA" && m.away === "sideB";
+    if (openSides) {
+      m.homeName = m.homeName || "Equipo 1";
+      m.awayName = m.awayName || "Equipo 2";
+      check(
+        [m.homeName, m.awayName].every(
+          (name) => validName(name) && name.length <= 32,
+        ),
+        "Revisá los nombres de los equipos",
+      );
+      m.homeName = m.homeName.trim();
+      m.awayName = m.awayName.trim();
+      check(
+        m.homeName.toLowerCase() !== m.awayName.toLowerCase(),
+        "Usá nombres distintos para los equipos",
+      );
+    }
+    m.lineup ??= {};
     check(
-      T.has(m.home) && T.has(m.away) && m.home !== m.away,
+      typeof m.lineup === "object" &&
+        !Array.isArray(m.lineup) &&
+        Object.entries(m.lineup).every(
+          ([pid, side]) =>
+            m.attendees.includes(pid) && ["home", "away"].includes(side),
+        ),
+      "Solo podés asignar jugadores confirmados a uno de los dos equipos.",
+    );
+    check(
+      openSides || (T.has(m.home) && T.has(m.away) && m.home !== m.away),
       "Elegí dos equipos diferentes",
     );
     check(
       !m.cup ||
         (C.has(m.cup) &&
-          [m.home, m.away].every((t) =>
-            cups.find((c) => c.id === m.cup).teams.includes(t),
-          )),
+          ((openSides && !m.score) ||
+            [m.home, m.away].every((t) =>
+              cups.find((c) => c.id === m.cup).teams.includes(t),
+            ))),
       "Revisá los equipos de la competencia",
     );
     check(!m.round || validName(m.round));
@@ -482,6 +503,33 @@ function validate(d, data) {
     } else check(!Object.keys(m.stats).length);
   }
 }
+// Las inscripciones en otras canchas no deben invalidar un reparto en curso.
+app.put("/api/matches/:id/lineup", async (req, res) => {
+  await db.transaction(async (tx) => {
+    const { data } = await tx.state(true);
+    await requireAdmin(tx, req);
+    const m = data.matches.find((x) => x.id === req.params.id);
+    check(m, "Partido inexistente", 404);
+    const { home, away, homeName, awayName, lineup, version } = req.body;
+    check(
+      (m.lineupVersion || 0) === version,
+      "Los equipos cambiaron. Volvé a abrir el partido.",
+      409,
+    );
+    check(lineup && typeof lineup === "object" && !Array.isArray(lineup));
+    Object.assign(m, {
+      home,
+      away,
+      homeName,
+      awayName,
+      lineup,
+      lineupVersion: version + 1,
+    });
+    validate(data, data);
+    await tx.save(data);
+  });
+  res.json({});
+});
 app.put("/api/state", async (req, res) => {
   const added = await db.transaction(async (tx) => {
     const { data, rev } = await tx.state(true);
@@ -489,6 +537,15 @@ app.put("/api/state", async (req, res) => {
     checkRevision(req, rev);
     const { teams, players, cups, matches } = req.body;
     const next = { teams, players, cups, matches, demo: data.demo };
+    for (const m of matches) {
+      const prev = data.matches.find((x) => x.id === m.id);
+      const changed =
+        prev &&
+        ["home", "away", "homeName", "awayName", "cup", "score", "lineup"].some(
+          (k) => JSON.stringify(prev[k]) !== JSON.stringify(m[k]),
+        );
+      m.lineupVersion = (prev?.lineupVersion || 0) + (changed ? 1 : 0);
+    }
     validate(next, data);
     const existing = new Set(data.matches.map((m) => m.id));
     await tx.save(next);
@@ -508,9 +565,7 @@ app.post("/api/reset", async (req, res) => {
       teams: [],
       matches: [],
       cups: [],
-      players: data.players
-        .filter((p) => !p.photo)
-        .map((p) => ({ ...p, team: "" })),
+      players: data.players.filter((p) => !p.photo),
       demo: false,
     });
   });

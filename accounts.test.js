@@ -106,7 +106,7 @@ test("Permisos, suspensión y recuperación de cuentas sin exponer correos", asy
   await player("profile", { ...edit, pid: actor, rev: state.rev }, 200, "PUT");
   state = await player("state");
   assert.equal(state.me.admin, false);
-  assert.equal(state.players.find((p) => p.id === pid).team, "");
+  assert.equal(state.players.find((p) => p.id === pid).team, undefined);
   assert.equal(state.players.find((p) => p.id === actor).name, "Luz Ríos");
   await put(admin, pid, edit);
   assert.equal((await player("state")).me, null);

@@ -23,7 +23,7 @@ export function seed() {
   ].map((name, i) => ({
     name,
     id: "p" + i,
-    team: "t" + (i % 4),
+
     photo: [11, 12, 32, 52, 75, 22, 36, 41, 33, 46, 57, 59][i],
   }));
   const cups = [
@@ -70,6 +70,14 @@ export function seed() {
       cost: 48000,
       limit: 10,
       attendees,
+      lineup: i
+        ? Object.fromEntries(
+            attendees.map((pid) => [
+              pid,
+              Number(pid.slice(1)) % 4 === a ? "home" : "away",
+            ]),
+          )
+        : {},
       score: i ? [x, y] : null,
       stats,
     };
