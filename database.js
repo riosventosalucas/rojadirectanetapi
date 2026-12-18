@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import mysql from "mysql2/promise";
 import { generateVAPIDKeys } from "web-push";
 import { seed } from "./seed.js";
@@ -60,7 +61,21 @@ export async function connect(
     ]) {
       if (!process.env[name]) throw Error("Falta configurar " + name);
     }
+    const caFile = process.env.MYSQL_SSL_CA_FILE;
+    const keyFile = process.env.MYSQL_SERVER_PUBLIC_KEY_FILE;
     const pool = mysql.createPool({
+      ...(caFile
+        ? {
+            ssl: {
+              ca: readFileSync(caFile),
+              rejectUnauthorized: true,
+              verifyIdentity: true,
+            },
+          }
+        : keyFile
+          ? { serverPublicKey: readFileSync(keyFile, "utf8") }
+          : {}),
+      allowPublicKeyRetrieval: false,
       host: process.env.MYSQL_HOST,
       port: Number(process.env.MYSQL_PORT || 3306),
       user: process.env.MYSQL_USER,

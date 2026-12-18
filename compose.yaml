@@ -9,8 +9,16 @@ services:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Configurá MYSQL_ROOT_PASSWORD}
     volumes:
       - mysql_data:/var/lib/mysql
+      - mysql_public:/mysql-public
     healthcheck:
-      test: ["CMD-SHELL", 'MYSQL_PWD="$$MYSQL_PASSWORD" mysql -h 127.0.0.1 -u "$$MYSQL_USER" "$$MYSQL_DATABASE" -e "SELECT 1"']
+      test:
+        - CMD-SHELL
+        - >-
+          MYSQL_PWD="$$MYSQL_PASSWORD" mysql -h 127.0.0.1 -u "$$MYSQL_USER" "$$MYSQL_DATABASE" -e "SELECT 1"
+          && (test -s /mysql-public/public_key.pem && test ! /var/lib/mysql/public_key.pem -nt /mysql-public/public_key.pem
+          || (cp /var/lib/mysql/public_key.pem /mysql-public/key.tmp
+          && chmod 644 /mysql-public/key.tmp
+          && mv /mysql-public/key.tmp /mysql-public/public_key.pem))
       interval: 5s
       timeout: 5s
       retries: 30
@@ -24,6 +32,7 @@ services:
       - "127.0.0.1:${API_PORT:-3100}:3100"
     environment:
       MYSQL_HOST: mysql
+      MYSQL_SERVER_PUBLIC_KEY_FILE: /mysql-public/public_key.pem
       MYSQL_DATABASE: rojadirectanet
       MYSQL_USER: roja
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Configurá MYSQL_PASSWORD}
@@ -32,6 +41,7 @@ services:
       TRUST_PROXY: ${TRUST_PROXY:-0}
     volumes:
       - api_data:/data
+      - mysql_public:/mysql-public:ro
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/api/health').then(r=>process.exit(r.ok?0:1))"]
       interval: 15s
@@ -39,4 +49,5 @@ services:
       retries: 5
 volumes:
   mysql_data:
+  mysql_public:
   api_data:

@@ -2,9 +2,54 @@
 
 [Frontend](https://github.com/riosventosalucas/rojadirectanet) · [API](https://github.com/riosventosalucas/rojadirectanetapi)
 
-Aplicación para un grupo de fútbol. El frontend React se comunica con una API Express independiente mediante rutas relativas bajo `/api`. Docker usa MySQL 8.4. En desarrollo local sin Docker, la API usa SQLite por defecto. Usá Node 22.23 o posterior compatible con node:sqlite.
+Aplicación para un grupo de fútbol. El frontend React se comunica con una API Express independiente mediante rutas relativas bajo `/api`. En producción se puede conectar al MySQL 8.0 existente. El stack aislado incluye MySQL 8.4. En desarrollo local sin Docker, la API usa SQLite por defecto. Usá Node 22.23 o posterior compatible con node:sqlite.
 
-## Docker con MySQL 8.4
+## Producción con un MySQL existente en Docker
+
+Probado con MySQL Community Server 8.0.45 y `caching_sha2_password`. El archivo `compose.prod.yaml` crea únicamente la API y su volumen de configuración. No inicia otro MySQL, no gestiona sus credenciales y no importa los datos del stack aislado. La API crea sus tablas en la base que indiques.
+
+### Preparación
+
+Usá una base dedicada y un usuario de aplicación con permisos sobre esa base. Si todavía no existen, un administrador de MySQL puede crearlos una sola vez. Adaptá el origen del usuario a la red de la API. Guardá la contraseña que devuelve MySQL de forma privada.
+
+```sql
+CREATE DATABASE rojadirectanet CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+CREATE USER 'roja'@'%' IDENTIFIED WITH caching_sha2_password BY RANDOM PASSWORD;
+GRANT CREATE, SELECT, INSERT, UPDATE, DELETE ON rojadirectanet.* TO 'roja'@'%';
+```
+
+Si ya existen, conservá el usuario y su contraseña efectiva. Ejecutá desde la carpeta del backend, reemplazando el nombre del contenedor. Usá una red de Docker definida por el usuario que ya comparta MySQL.
+
+```sh
+git pull --ff-only
+DB_CONTAINER=nombre_real_del_contenedor_mysql
+docker inspect --format '{{range $name, $net := .NetworkSettings.Networks}}{{println $name}}{{end}}' "$DB_CONTAINER"
+sh mysql-trust.sh "$DB_CONTAINER"
+umask 077
+cp -n prod.env.example .env.prod
+```
+
+Editá `.env.prod`. Configurá `MYSQL_NETWORK` con el nombre de la red, `MYSQL_HOST` con el nombre del contenedor o su alias dentro de esa red y `MYSQL_PORT` con el puerto interno, normalmente 3306. Completá `MYSQL_DATABASE`, `MYSQL_USER` y `MYSQL_PASSWORD`. Conservá las comillas simples de la contraseña para evitar interpolaciones de Compose. Las variables exportadas en la terminal tienen prioridad sobre el archivo. Si el puerto 3100 ya está ocupado, elegí otro `API_PORT` y ajustá el proxy. El archivo del stack aislado, `.env`, es independiente.
+
+El script copia solo la clave pública del contenedor en `.mysql-trust/public_key.pem`. Si usás otra ruta de clave pública, copiá la que corresponda a `caching_sha2_password_public_key_path`. Repetí la copia y recreá la API si se renueva la clave. La clave RSA protege el intercambio de contraseña. Para cifrar la sesión completa, montá el certificado de la CA en `.mysql-trust/ca.pem`, habilitá `MYSQL_SSL_CA_FILE=/mysql-trust/ca.pem` y usá como host un nombre incluido en el certificado del servidor. La configuración TLS tiene prioridad sobre la clave RSA. Ver [autenticación SHA-2 de MySQL](https://dev.mysql.com/doc/refman/8.0/en/caching-sha2-pluggable-authentication.html).
+
+### Arranque y comprobación
+
+Usá siempre el archivo de producción para este proyecto. Si el stack aislado está activo y usa el mismo puerto, detené solo su API con `docker compose -f compose.yaml stop api` desde la carpeta del stack original. Conservá los volúmenes.
+
+```sh
+docker compose --env-file .env.prod -f compose.prod.yaml up -d --build --wait
+curl -fsS http://127.0.0.1:3100/api/health
+docker compose --env-file .env.prod -f compose.prod.yaml logs --tail=40 api
+```
+
+Para una base nueva, obtené el código privado con `docker compose --env-file .env.prod -f compose.prod.yaml exec api cat /data/setup.secret`. Publicá `/api/*` mediante un proxy HTTPS que preserve el prefijo. Las cookies de producción requieren HTTPS.
+
+- `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED` indica que falta la clave pública confiable o TLS. Verificá la imagen desplegada y el montaje.
+- `ER_ACCESS_DENIED_ERROR` requiere revisar la contraseña y la cuenta que corresponde al origen de la conexión. Modificar el archivo de entorno no actualiza la credencial almacenada en MySQL.
+- `ENOTFOUND` o `ECONNREFUSED` requieren revisar la red, el host y el puerto interno.
+
+## Alternativa aislada con MySQL 8.4
 
 La instalación nueva crea una base sin datos de ejemplo. Si querés conservar un grupo SQLite, seguí la sección de migración antes de iniciar la API por primera vez.
 
@@ -45,10 +90,6 @@ docker compose run --rm --no-deps -v "$PWD/grupo.sqlite:/import.sqlite:ro" api n
 ```
 
 Esperá el mensaje **Migración completada** antes de ejecutar `docker compose up -d --wait`. El importador abre el archivo en modo lectura, exige tablas de destino vacías y copia los registros en una transacción. Si ya existía una cuenta administradora, ingresá con sus credenciales. Conservá el original como respaldo.
-
-### Usar una instancia MySQL propia
-
-La imagen de la API acepta `DB_DRIVER=mysql`, `MYSQL_HOST`, `MYSQL_PORT` (3306 por defecto), `MYSQL_DATABASE`, `MYSQL_USER` y `MYSQL_PASSWORD`. Usá una base dedicada y una cuenta con permisos para crear tablas y leer y modificar registros. Para usar el contenedor de API sin el servicio mysql de este Compose, configurá esas variables en tu propio despliegue. Indicá `SEED_DEMO=false` para arrancar sin equipos ficticios.
 
 ## Inicio local sin Docker
 

@@ -1,0 +1,35 @@
+# Solo la API. MySQL ya existe y pertenece a otro proyecto.
+name: rojadirectanet-prod
+services:
+  api:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${API_PORT:-3100}:3100"
+    environment:
+      MYSQL_HOST: ${MYSQL_HOST:?Indicá el nombre del contenedor MySQL}
+      MYSQL_PORT: ${MYSQL_PORT:-3306}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?Indicá la base de la app}
+      MYSQL_USER: ${MYSQL_USER:?Indicá el usuario de la app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Indicá la contraseña del usuario existente}
+      MYSQL_SERVER_PUBLIC_KEY_FILE: /mysql-trust/public_key.pem
+      MYSQL_SSL_CA_FILE: ${MYSQL_SSL_CA_FILE:-}
+      SEED_DEMO: "false"
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+      TRUST_PROXY: ${TRUST_PROXY:-0}
+    volumes:
+      - api_data:/data
+      - ./.mysql-trust:/mysql-trust:ro,Z
+    networks:
+      - mysql_external
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/api/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+volumes:
+  api_data:
+networks:
+  mysql_external:
+    external: true
+    name: ${MYSQL_NETWORK:?Indicá la red Docker de MySQL}
