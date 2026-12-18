@@ -1,0 +1,8 @@
+*
+!package.json
+!package-lock.json
+!database.js
+!migrate.js
+!push.js
+!seed.js
+!server.js

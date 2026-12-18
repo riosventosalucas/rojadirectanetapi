@@ -2,39 +2,25 @@ import { setupPush } from "./push.js";
 import express from "express";
 import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
-import { DatabaseSync } from "node:sqlite";
+import { connect, initialize } from "./database.js";
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
-import { seed } from "./seed.js";
+
 process.chdir(process.env.DATA_DIR || import.meta.dirname);
-const app = express(),
-  db = new DatabaseSync(process.env.DB || "grupo.sqlite");
+const app = express();
+const db = await connect();
+await initialize(db);
 const token = () => randomBytes(24).toString("hex");
-db.exec(`CREATE TABLE IF NOT EXISTS users(email TEXT PRIMARY KEY, pid TEXT UNIQUE, hash TEXT, admin INTEGER);
-CREATE TABLE IF NOT EXISTS pending(pid TEXT PRIMARY KEY,team TEXT);
-CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,email TEXT,expires INTEGER);
-CREATE TABLE IF NOT EXISTS data(id INTEGER PRIMARY KEY,body TEXT,rev INTEGER)`);
-const sql = (s) => db.prepare(s);
-let row = sql("SELECT * FROM data").get(),
-  data = row ? JSON.parse(row.body) : seed(),
-  rev = row?.rev || 0;
-function save() {
-  sql("INSERT OR REPLACE INTO data VALUES(1,?,?)").run(
-    JSON.stringify(data),
-    ++rev,
-  );
-}
-if (!row) {
-  for (const p of data.players)
-    sql("INSERT INTO users VALUES(?,?,NULL,0)").run(
-      p.id + "@example.com",
-      p.id,
-    );
-  save();
-}
-const setup = () => !sql("SELECT email FROM users WHERE admin=1").get();
-if (setup() && !fs.existsSync("setup.secret"))
-  fs.writeFileSync("setup.secret", token(), { mode: 0o600 });
+const setup = async (tx) =>
+  !(await tx.get("SELECT pid FROM users WHERE admin=1 LIMIT 1"));
+if ((await setup(db)) && !fs.existsSync("setup.secret"))
+  fs.writeFileSync("setup.secret", token(), { mode: 0o600, flag: "wx" });
+if (process.env.TRUST_PROXY)
+  app.set("trust proxy", Number(process.env.TRUST_PROXY));
+app.get("/api/health", async (req, res) => {
+  await db.get("SELECT 1");
+  res.json({ ok: true });
+});
 function check(ok, msg = "Datos inválidos", status = 400) {
   if (!ok) throw Object.assign(new Error(msg), { status });
 }
@@ -43,25 +29,28 @@ app.use(
   express.json({ limit: "1mb" }),
   rateLimit({ windowMs: 60000, limit: 240 }),
 );
-app.use((req, res, next) => {
+app.use(async (req, res, next) => {
   res.set("Cache-Control", "no-store");
   if (req.method !== "GET" && !req.is("application/json"))
     return res.sendStatus(415);
   req.sid = req.headers.cookie?.match(/(?:^|; *)rd=([a-f0-9]+)/)?.[1] || "";
-  req.user = sql(
-    "SELECT users.* FROM sessions JOIN users USING(email) WHERE id=? AND expires>?",
-  ).get(req.sid, Date.now());
+  req.user = req.sid
+    ? await db.get(
+        "SELECT u.*, p.pid AS needsProfile FROM sessions s JOIN users u ON s.email=u.email LEFT JOIN pending p ON u.pid=p.pid WHERE s.id=? AND s.expires>?",
+        req.sid,
+        Date.now(),
+      )
+    : null;
   next();
 });
-const notify = setupPush(app, db);
-const pending = (pid) => sql("SELECT team FROM pending WHERE pid=?").get(pid);
+const notify = await setupPush(app, db);
 const admin = (req) =>
   check(
-    req.user?.admin && !pending(req.user.pid),
+    req.user?.admin && !req.user.needsProfile,
     "Ingresá como administrador",
     403,
   );
-const user = (email) => sql("SELECT * FROM users WHERE email=?").get(email);
+const user = (tx, email) => tx.get("SELECT * FROM users WHERE email=?", email);
 const mail = (v) => {
   const e = String(v || "")
     .trim()
@@ -74,11 +63,16 @@ const mail = (v) => {
 };
 const validName = (n) =>
   typeof n === "string" && n.trim() && !n.includes("@") && n.length <= 70;
-function session(res, email) {
+async function session(tx, res, email) {
   const sid = token(),
     age = 7 * 86400000;
-  sql("DELETE FROM sessions WHERE expires<=?").run(Date.now());
-  sql("INSERT INTO sessions VALUES(?,?,?)").run(sid, email, Date.now() + age);
+  await tx.run("DELETE FROM sessions WHERE expires<=?", Date.now());
+  await tx.run(
+    "INSERT INTO sessions VALUES(?,?,?)",
+    sid,
+    email,
+    Date.now() + age,
+  );
   res.cookie("rd", sid, {
     httpOnly: true,
     sameSite: "lax",
@@ -86,119 +80,128 @@ function session(res, email) {
     maxAge: age,
   });
 }
-app.get("/api/state", (req, res) => {
+app.get("/api/state", async (req, res) => {
+  const { data, rev } = await db.state();
   const u = req.user;
   res.json({
     ...data,
     rev,
-    setup: setup(),
+    setup: await setup(db),
     me: u
-      ? { needsProfile: !!pending(u.pid), pid: u.pid, admin: !!u.admin }
+      ? { needsProfile: !!u.needsProfile, pid: u.pid, admin: !!u.admin }
       : null,
     users:
-      u?.admin && !pending(u.pid)
-        ? sql("SELECT pid,admin,hash IS NOT NULL AS active FROM users").all()
+      u?.admin && !u.needsProfile
+        ? await db.all("SELECT pid,admin,hash IS NOT NULL AS active FROM users")
         : [],
   });
 });
-app.post("/api/logout", (req, res) => {
-  sql("DELETE FROM sessions WHERE id=?").run(req.sid);
+app.post("/api/logout", async (req, res) => {
+  await db.run("DELETE FROM sessions WHERE id=?", req.sid);
   res.clearCookie("rd").json({});
 });
-app.post("/api/auth", rateLimit({ windowMs: 60000, limit: 15 }), (req, res) => {
-  const { mode, password, code, team = "", role } = req.body,
-    email = mail(req.body.email),
-    u = user(email);
-  check(
-    typeof password === "string" &&
-      password.length >= 8 &&
-      password.length <= 128,
-    "Usá entre 8 y 128 caracteres",
-  );
-  if (mode === "login") {
-    const [salt, hash] = (u?.hash || "x:").split(":");
-    const result = scryptSync(password, salt, 64);
-    check(
-      hash && timingSafeEqual(result, Buffer.from(hash, "hex")),
-      "Email o contraseña incorrectos",
-      401,
-    );
-  } else {
-    check(["setup", "create", "register"].includes(mode));
-    if (mode === "setup")
+app.post(
+  "/api/auth",
+  rateLimit({ windowMs: 60000, limit: 15 }),
+  async (req, res) => {
+    const { mode, password, code, team = "", role } = req.body,
+      email = mail(req.body.email);
+    await db.transaction(async (tx) => {
+      const { data } = await tx.state(true);
+      const u = await user(tx, email);
       check(
-        setup() && code === fs.readFileSync("setup.secret", "utf8").trim(),
-        "Código de configuración inválido",
+        typeof password === "string" &&
+          password.length >= 8 &&
+          password.length <= 128,
+        "Usá entre 8 y 128 caracteres",
       );
-    if (mode === "create") admin(req);
-    check(!u, "Ese email ya está registrado");
+      if (mode === "login") {
+        const [salt, hash] = (u?.hash || "x:").split(":");
+        const result = scryptSync(password, salt, 64);
+        check(
+          hash && timingSafeEqual(result, Buffer.from(hash, "hex")),
+          "Email o contraseña incorrectos",
+          401,
+        );
+      } else {
+        check(["setup", "create", "register"].includes(mode));
+        if (mode === "setup")
+          check(
+            (await setup(tx)) &&
+              code === fs.readFileSync("setup.secret", "utf8").trim(),
+            "Código de configuración inválido",
+          );
+        if (mode === "create") admin(req);
+        check(!u, "Ese email ya está registrado");
 
-    check(
-      !team || (mode === "create" && data.teams.some((t) => t.id === team)),
-    );
-    const salt = token(),
-      pid = token();
-    const isAdmin = mode === "setup" || (mode === "create" && role === "admin");
-    sql("INSERT INTO users VALUES(?,?,?,?)").run(
-      email,
-      pid,
-      salt + ":" + scryptSync(password, salt, 64).toString("hex"),
-      Number(isAdmin),
-    );
-    sql("INSERT INTO pending VALUES(?,?)").run(pid, team);
-    if (mode === "setup") fs.unlinkSync("setup.secret");
-  }
-  if (mode !== "create") session(res, email);
-  res.json({});
-});
-app.post("/api/profile", (req, res) => {
+        check(
+          !team || (mode === "create" && data.teams.some((t) => t.id === team)),
+        );
+        const salt = token(),
+          pid = token();
+        const isAdmin =
+          mode === "setup" || (mode === "create" && role === "admin");
+        await tx.run(
+          "INSERT INTO users VALUES(?,?,?,?)",
+          email,
+          pid,
+          salt + ":" + scryptSync(password, salt, 64).toString("hex"),
+          Number(isAdmin),
+        );
+        await tx.run("INSERT INTO pending VALUES(?,?)", pid, team);
+      }
+      if (mode !== "create") await session(tx, res, email);
+    });
+    if (mode === "setup") fs.rmSync("setup.secret", { force: true });
+    res.json({});
+  },
+);
+app.post("/api/profile", async (req, res) => {
   check(req.user, "Ingresá para completar tu perfil", 401);
-  const id = req.user.pid,
-    profile = pending(id);
-  check(profile, "El perfil ya está completo", 409);
-  const { firstName, lastName } = req.body;
-  check(
-    [firstName, lastName].every((n) => validName(n) && /\p{L}/u.test(n)),
-    "Ingresá nombre y apellido sin direcciones de correo.",
-  );
-  const name = firstName.trim() + " " + lastName.trim();
-  check(validName(name), "El nombre completo admite hasta 70 caracteres.");
-  const team = data.teams.some((t) => t.id === profile.team)
-    ? profile.team
-    : "";
-  db.exec("BEGIN");
-  try {
+  await db.transaction(async (tx) => {
+    const { data } = await tx.state(true);
+    const id = req.user.pid,
+      profile = await tx.get("SELECT team FROM pending WHERE pid=?", id);
+    check(profile, "El perfil ya está completo", 409);
+    const { firstName, lastName } = req.body;
+    check(
+      [firstName, lastName].every((n) => validName(n) && /\p{L}/u.test(n)),
+      "Ingresá nombre y apellido sin direcciones de correo.",
+    );
+    const name = firstName.trim() + " " + lastName.trim();
+    check(validName(name), "El nombre completo admite hasta 70 caracteres.");
+    const team = data.teams.some((t) => t.id === profile.team)
+      ? profile.team
+      : "";
     data.players.push({ id, name, team });
-    sql("DELETE FROM pending WHERE pid=?").run(id);
-    save();
-    db.exec("COMMIT");
-  } catch (e) {
-    db.exec("ROLLBACK");
-    data.players.pop();
-    throw e;
-  }
+    await tx.run("DELETE FROM pending WHERE pid=?", id);
+    await tx.save(data);
+  });
   res.json({});
 });
-app.post("/api/attendance", (req, res) => {
-  const { id, email, going } = req.body,
-    m = data.matches.find((m) => m.id === id),
-    u = req.user || user(mail(email));
-  check(m && !m.score, "Partido cerrado o inexistente");
-  check(u, "Email sin registrar. Creá tu cuenta primero.");
-  check(
-    !pending(u.pid),
-    "Ingresá y completá tu nombre y apellido antes de confirmar.",
-  );
-  check(typeof going === "boolean");
-  const set = new Set(m.attendees);
-  if (going) set.add(u.pid);
-  else set.delete(u.pid);
-  check(set.size <= m.limit, "Ya se completó el cupo");
-  m.attendees = [...set];
-  save();
+app.post("/api/attendance", async (req, res) => {
+  await db.transaction(async (tx) => {
+    const { data } = await tx.state(true);
+    const { id, email, going } = req.body,
+      m = data.matches.find((m) => m.id === id),
+      u = req.user || (await user(tx, mail(email)));
+    check(m && !m.score, "Partido cerrado o inexistente");
+    check(u, "Email sin registrar. Creá tu cuenta primero.");
+    check(
+      !(await tx.get("SELECT pid FROM pending WHERE pid=?", u.pid)),
+      "Ingresá y completá tu nombre y apellido antes de confirmar.",
+    );
+    check(typeof going === "boolean");
+    const set = new Set(m.attendees);
+    if (going) set.add(u.pid);
+    else set.delete(u.pid);
+    check(set.size <= m.limit, "Ya se completó el cupo");
+    m.attendees = [...set];
+    await tx.save(data);
+  });
   res.json({});
 });
-function validate(d) {
+function validate(d, data) {
   const ids = (arr) => new Set(arr.map((o) => o.id));
   const { teams, players, cups, matches } = d,
     T = ids(teams),
@@ -280,38 +283,42 @@ function validate(d) {
     } else check(!Object.keys(m.stats).length);
   }
 }
-app.put("/api/state", (req, res) => {
+app.put("/api/state", async (req, res) => {
   admin(req);
-  check(
-    req.body.rev === rev,
-    "El grupo cambió. Volvé a abrir el formulario.",
-    409,
-  );
-  const { teams, players, cups, matches } = req.body;
-  const next = { teams, players, cups, matches, demo: data.demo };
-  validate(next);
-  const existing = new Set(data.matches.map((m) => m.id));
-  const added = matches.filter((m) => !m.score && !existing.has(m.id));
-  data = next;
-  save();
+  const added = await db.transaction(async (tx) => {
+    const { data, rev } = await tx.state(true);
+    check(
+      req.body.rev === rev,
+      "El grupo cambió. Volvé a abrir el formulario.",
+      409,
+    );
+    const { teams, players, cups, matches } = req.body;
+    const next = { teams, players, cups, matches, demo: data.demo };
+    validate(next, data);
+    const existing = new Set(data.matches.map((m) => m.id));
+    await tx.save(next);
+    return matches.filter((m) => !m.score && !existing.has(m.id));
+  });
   for (const match of added)
     notify(match).catch(() => console.warn("Error en el envío de avisos"));
   res.json({});
 });
-app.post("/api/reset", (req, res) => {
+app.post("/api/reset", async (req, res) => {
   admin(req);
-  check(data.demo && req.body.rev === rev);
-  sql("DELETE FROM users WHERE hash IS NULL").run();
-  data = {
-    teams: [],
-    matches: [],
-    cups: [],
-    players: data.players
-      .filter((p) => !p.photo)
-      .map((p) => ({ ...p, team: "" })),
-    demo: false,
-  };
-  save();
+  await db.transaction(async (tx) => {
+    const { data, rev } = await tx.state(true);
+    check(data.demo && req.body.rev === rev);
+    await tx.run("DELETE FROM users WHERE hash IS NULL");
+    await tx.save({
+      teams: [],
+      matches: [],
+      cups: [],
+      players: data.players
+        .filter((p) => !p.photo)
+        .map((p) => ({ ...p, team: "" })),
+      demo: false,
+    });
+  });
   res.json({});
 });
 app.use((err, req, res, next) =>
@@ -319,7 +326,20 @@ app.use((err, req, res, next) =>
     .status(err.status || 500)
     .json({ error: err.status ? err.message : "Error del servidor" }),
 );
-const server = app.listen(process.env.PORT || 3100, "127.0.0.1", () => {
-  console.log("API lista", server.address().port);
-  process.send?.(server.address().port);
-});
+const server = app.listen(
+  process.env.PORT || 3100,
+  process.env.HOST || "127.0.0.1",
+  () => {
+    console.log("API lista", server.address().port);
+    process.send?.(server.address().port);
+  },
+);
+
+function shutdown() {
+  server.close(async () => {
+    await db.close();
+    process.exit(0);
+  });
+}
+process.once("SIGTERM", shutdown);
+process.once("SIGINT", shutdown);

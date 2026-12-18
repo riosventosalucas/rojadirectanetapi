@@ -27,49 +27,45 @@ function validSubscription(sub) {
     return false;
   }
 }
-export function setupPush(
+export async function setupPush(
   app,
   db,
   send = webpush.sendNotification.bind(webpush),
 ) {
-  db.exec(`CREATE TABLE IF NOT EXISTS push_keys(id INTEGER PRIMARY KEY, publicKey TEXT, privateKey TEXT);
- CREATE TABLE IF NOT EXISTS subscriptions(endpoint TEXT PRIMARY KEY, auth TEXT, p256dh TEXT);`);
-  let keys = db
-    .prepare("SELECT publicKey,privateKey FROM push_keys WHERE id=1")
-    .get();
-  if (!keys) {
-    keys = webpush.generateVAPIDKeys();
-    db.prepare("INSERT INTO push_keys VALUES (1,?,?)").run(
-      keys.publicKey,
-      keys.privateKey,
-    );
-  }
+  const keys = await db.get(
+    "SELECT publicKey,privateKey FROM push_keys WHERE id=1",
+  );
   const vapidDetails = {
     ...keys,
     subject:
       process.env.VAPID_SUBJECT ||
       "https://github.com/riosventosalucas/rojadirectanetapi",
   };
-  const remove = db.prepare(
-    "DELETE FROM subscriptions WHERE endpoint=? AND auth=?",
-  );
+  const remove = (endpoint, auth) =>
+    db.run(
+      "DELETE FROM subscriptions WHERE endpoint=? AND auth=?",
+      endpoint,
+      auth,
+    );
   app.get("/api/push/key", (_, res) => res.json({ key: keys.publicKey }));
   app.post(
     "/api/push",
     rateLimit({ windowMs: 60000, limit: 30 }),
-    (req, res) => {
+    async (req, res) => {
       const { subscription: sub, enabled } = req.body;
       if (!validSubscription(sub) || typeof enabled !== "boolean")
         return res
           .status(400)
           .json({ error: "Suscripción no válida para este navegador." });
       if (enabled) {
-        db.prepare("INSERT OR IGNORE INTO subscriptions VALUES(?,?,?)").run(
+        await db.run(
+          db.insertIgnore +
+            " INTO subscriptions (endpoint,auth,p256dh) VALUES(?,?,?)",
           sub.endpoint,
           sub.keys.auth,
           sub.keys.p256dh,
         );
-      } else remove.run(sub.endpoint, sub.keys.auth);
+      } else await remove(sub.endpoint, sub.keys.auth);
       res.json({});
     },
   );
@@ -78,7 +74,7 @@ export function setupPush(
       id: match.id,
       body: "Hay un nuevo partido en Roja Directa NET.",
     });
-    const list = db.prepare("SELECT * FROM subscriptions").all();
+    const list = await db.all("SELECT endpoint,auth,p256dh FROM subscriptions");
     for (let i = 0; i < list.length; i += 10) {
       await Promise.all(
         list.slice(i, i + 10).map(async ({ endpoint, auth, p256dh }) => {
@@ -89,7 +85,7 @@ export function setupPush(
               timeout: 10000,
             });
           } catch (err) {
-            if ([404, 410].includes(err.statusCode)) remove.run(endpoint, auth);
+            if ([404, 410].includes(err.statusCode)) await remove(endpoint, auth);
             else
               console.warn(
                 "No se entregó un aviso push",

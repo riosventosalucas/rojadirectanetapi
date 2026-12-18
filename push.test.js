@@ -1,16 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
-import { DatabaseSync } from "node:sqlite";
+import { connect, initialize } from "./database.js";
 import { randomBytes } from "node:crypto";
 import { generateVAPIDKeys, generateRequestDetails } from "web-push";
 import { setupPush } from "./push.js";
 test("Suscripciones, cifrado, bajas y limpieza de avisos vencidos", async (t) => {
   const app = express();
   app.use(express.json());
-  const db = new DatabaseSync(":memory:");
+  const db = await connect("sqlite", ":memory:");
+  await initialize(db);
   const sent = [];
-  const notify = setupPush(app, db, async (sub, body, opts) => {
+  const notify = await setupPush(app, db, async (sub, body, opts) => {
     const request = await generateRequestDetails(sub, body, opts);
     sent.push({
       endpoint: sub.endpoint,

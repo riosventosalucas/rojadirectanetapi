@@ -1,0 +1,42 @@
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: rojadirectanet
+      MYSQL_USER: roja
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Configurá MYSQL_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Configurá MYSQL_ROOT_PASSWORD}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", 'MYSQL_PWD="$$MYSQL_PASSWORD" mysql -h 127.0.0.1 -u "$$MYSQL_USER" "$$MYSQL_DATABASE" -e "SELECT 1"']
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  api:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${API_PORT:-3100}:3100"
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_DATABASE: rojadirectanet
+      MYSQL_USER: roja
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Configurá MYSQL_PASSWORD}
+      SEED_DEMO: ${SEED_DEMO:-false}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+      TRUST_PROXY: ${TRUST_PROXY:-0}
+    volumes:
+      - api_data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/api/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+volumes:
+  mysql_data:
+  api_data:
