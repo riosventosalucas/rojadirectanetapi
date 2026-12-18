@@ -33,7 +33,7 @@ Abrí [la aplicación](http://localhost:5173). Vite reenvía las llamadas a la A
 
 ## Configurar el grupo
 
-1. Elegí **Ingresar → Configurar primer administrador**. Copiá el código privado de `backend/setup.secret`, ingresá nombre, correo y contraseña. El código se elimina al crear el primer administrador.
+1. Elegí **Ingresar → Configurar primer administrador**. Copiá el código privado de `backend/setup.secret`, ingresá correo y contraseña. En el paso siguiente, completá nombre y apellido. El código se elimina al crear el primer administrador.
 2. Antes de cargar partidos reales, usá **Mi cuenta → Borrar datos de ejemplo y reiniciar grupo**. Esto elimina todos los equipos, competencias y partidos, incluidos los que hayas agregado. Conserva las cuentas reales sin equipo asignado. La opción solo existe mientras el grupo tiene datos de ejemplo.
 3. En **Equipos** agregá equipos y jugadores. También podés crear usuarios desde **Mi cuenta** y otorgarles rol de administrador. Quienes se registren por su cuenta entran como jugadores sin equipo. Tocá su nombre en **Equipos** para asignarlos.
 4. En **Competencias** agregá ligas o torneos y elegí sus equipos. Programá los cruces manualmente en **Nuevo partido**, con jornada o fase opcional. La clasificación suma 3 puntos por victoria, 1 por empate y desempata por diferencia de gol. No se generan llaves automáticas.
@@ -42,9 +42,15 @@ Abrí [la aplicación](http://localhost:5173). Vite reenvía las llamadas a la A
 
 ## Acceso y datos
 
-El tablero, los nombres y las estadísticas son públicos. La asistencia por correo permite responder por otra persona si se conoce su dirección. No se envían correos ni se comprueba la titularidad del email. El registro está abierto. Las cuentas reciben sesiones de siete días mediante cookies HttpOnly. El administrador puede consultar los correos.
+El tablero, los nombres y las estadísticas son públicos. La asistencia por correo permite responder por otra persona si se conoce su dirección. No se envían correos ni se comprueba la titularidad del email. El registro está abierto. Las cuentas reciben sesiones de siete días mediante cookies HttpOnly. Los correos se conservan en la base privada de la API. El estado de la aplicación omite los correos para todos los roles. Si el administrador da de alta una cuenta, su titular completará el nombre y apellido al iniciar sesión. Con sesión iniciada, la asistencia se confirma directamente.
 
-La API admite GET y PUT en `/api/state` para leer y guardar el estado, con revisión para evitar sobrescrituras. La escritura requiere administrador. Las rutas POST son `/api/auth`, `/api/logout`, `/api/attendance` y `/api/reset`. Los datos se guardan en `backend/grupo.sqlite`. Podés definir DATA_DIR con una ruta persistente existente para la base y el código inicial. Mantené ambos archivos privados. Usá una sola instancia de la API y hacé copias de la base con el proceso detenido.
+La API admite GET y PUT en `/api/state` para leer y guardar el estado, con revisión para evitar sobrescrituras. La escritura requiere administrador. Las rutas POST son `/api/auth`, `/api/logout`, `/api/attendance`, `/api/profile` y `/api/reset`. Los datos se guardan en `backend/grupo.sqlite`. Podés definir DATA_DIR con una ruta persistente existente para la base y el código inicial. Mantené ambos archivos privados. Usá una sola instancia de la API y hacé copias de la base con el proceso detenido.
+
+## Notificaciones de partidos
+
+Tocá la campana, elegí **Activar notificaciones** y aceptá el permiso. La preferencia se aplica a ese navegador y dispositivo y se conserva al cerrar sesión. Para cancelar, volvé a la campana y elegí **Desactivar notificaciones**. En iPhone abrí la app desde la pantalla de inicio. Usá HTTPS o localhost para las pruebas.
+
+La API genera y conserva las claves VAPID y las suscripciones en SQLite. Conservá la base al actualizar. Podés configurar VAPID_SUBJECT con la URL HTTPS pública del sitio. El envío requiere acceso saliente a los servicios Web Push. GET `/api/push/key` devuelve la clave pública y POST `/api/push` registra o elimina una suscripción. Cada nuevo partido programado genera un aviso que abre su detalle. Editar, cargar resultados y confirmar asistencia no generan avisos.
 
 ## Instalación y publicación
 

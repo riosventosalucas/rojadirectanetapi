@@ -1,3 +1,4 @@
+import { setupPush } from "./push.js";
 import express from "express";
 import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
@@ -10,6 +11,7 @@ const app = express(),
   db = new DatabaseSync(process.env.DB || "grupo.sqlite");
 const token = () => randomBytes(24).toString("hex");
 db.exec(`CREATE TABLE IF NOT EXISTS users(email TEXT PRIMARY KEY, pid TEXT UNIQUE, hash TEXT, admin INTEGER);
+CREATE TABLE IF NOT EXISTS pending(pid TEXT PRIMARY KEY,team TEXT);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,email TEXT,expires INTEGER);
 CREATE TABLE IF NOT EXISTS data(id INTEGER PRIMARY KEY,body TEXT,rev INTEGER)`);
 const sql = (s) => db.prepare(s);
@@ -51,8 +53,14 @@ app.use((req, res, next) => {
   ).get(req.sid, Date.now());
   next();
 });
+const notify = setupPush(app, db);
+const pending = (pid) => sql("SELECT team FROM pending WHERE pid=?").get(pid);
 const admin = (req) =>
-  check(req.user?.admin, "Ingresá como administrador", 403);
+  check(
+    req.user?.admin && !pending(req.user.pid),
+    "Ingresá como administrador",
+    403,
+  );
 const user = (email) => sql("SELECT * FROM users WHERE email=?").get(email);
 const mail = (v) => {
   const e = String(v || "")
@@ -64,7 +72,8 @@ const mail = (v) => {
   );
   return e;
 };
-const validName = (n) => typeof n === "string" && n.trim() && n.length <= 70;
+const validName = (n) =>
+  typeof n === "string" && n.trim() && !n.includes("@") && n.length <= 70;
 function session(res, email) {
   const sid = token(),
     age = 7 * 86400000;
@@ -83,12 +92,13 @@ app.get("/api/state", (req, res) => {
     ...data,
     rev,
     setup: setup(),
-    me: u ? { email: u.email, pid: u.pid, admin: !!u.admin } : null,
-    users: u?.admin
-      ? sql(
-          "SELECT email,pid,admin,hash IS NOT NULL AS active FROM users",
-        ).all()
-      : [],
+    me: u
+      ? { needsProfile: !!pending(u.pid), pid: u.pid, admin: !!u.admin }
+      : null,
+    users:
+      u?.admin && !pending(u.pid)
+        ? sql("SELECT pid,admin,hash IS NOT NULL AS active FROM users").all()
+        : [],
   });
 });
 app.post("/api/logout", (req, res) => {
@@ -96,7 +106,7 @@ app.post("/api/logout", (req, res) => {
   res.clearCookie("rd").json({});
 });
 app.post("/api/auth", rateLimit({ windowMs: 60000, limit: 15 }), (req, res) => {
-  const { mode, name, password, code, team = "", role } = req.body,
+  const { mode, password, code, team = "", role } = req.body,
     email = mail(req.body.email),
     u = user(email);
   check(
@@ -122,7 +132,7 @@ app.post("/api/auth", rateLimit({ windowMs: 60000, limit: 15 }), (req, res) => {
       );
     if (mode === "create") admin(req);
     check(!u, "Ese email ya está registrado");
-    check(validName(name), "Ingresá un nombre");
+
     check(
       !team || (mode === "create" && data.teams.some((t) => t.id === team)),
     );
@@ -135,19 +145,50 @@ app.post("/api/auth", rateLimit({ windowMs: 60000, limit: 15 }), (req, res) => {
       salt + ":" + scryptSync(password, salt, 64).toString("hex"),
       Number(isAdmin),
     );
-    data.players.push({ id: pid, name: name.trim(), team });
-    save();
+    sql("INSERT INTO pending VALUES(?,?)").run(pid, team);
     if (mode === "setup") fs.unlinkSync("setup.secret");
   }
   if (mode !== "create") session(res, email);
   res.json({});
 });
+app.post("/api/profile", (req, res) => {
+  check(req.user, "Ingresá para completar tu perfil", 401);
+  const id = req.user.pid,
+    profile = pending(id);
+  check(profile, "El perfil ya está completo", 409);
+  const { firstName, lastName } = req.body;
+  check(
+    [firstName, lastName].every((n) => validName(n) && /\p{L}/u.test(n)),
+    "Ingresá nombre y apellido sin direcciones de correo.",
+  );
+  const name = firstName.trim() + " " + lastName.trim();
+  check(validName(name), "El nombre completo admite hasta 70 caracteres.");
+  const team = data.teams.some((t) => t.id === profile.team)
+    ? profile.team
+    : "";
+  db.exec("BEGIN");
+  try {
+    data.players.push({ id, name, team });
+    sql("DELETE FROM pending WHERE pid=?").run(id);
+    save();
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    data.players.pop();
+    throw e;
+  }
+  res.json({});
+});
 app.post("/api/attendance", (req, res) => {
   const { id, email, going } = req.body,
     m = data.matches.find((m) => m.id === id),
-    u = user(mail(email));
+    u = req.user || user(mail(email));
   check(m && !m.score, "Partido cerrado o inexistente");
   check(u, "Email sin registrar. Creá tu cuenta primero.");
+  check(
+    !pending(u.pid),
+    "Ingresá y completá tu nombre y apellido antes de confirmar.",
+  );
   check(typeof going === "boolean");
   const set = new Set(m.attendees);
   if (going) set.add(u.pid);
@@ -176,8 +217,14 @@ function validate(d) {
     players.length === data.players.length &&
       data.players.every((p) => P.has(p.id)),
   );
-  for (const p of players)
+  for (const p of players) {
+    check(
+      /^\S+\s+.+/u.test(p.name.trim()) ||
+        data.players.some((old) => old.id === p.id && old.name === p.name),
+      "Ingresá nombre y apellido",
+    );
     check(!p.team || T.has(p.team), "Hay jugadores en ese equipo");
+  }
   for (const t of teams)
     check(/^#[0-9a-f]{6}$/i.test(t.color) && [0, 1, 2, 3].includes(t.style));
   for (const c of cups)
@@ -243,8 +290,12 @@ app.put("/api/state", (req, res) => {
   const { teams, players, cups, matches } = req.body;
   const next = { teams, players, cups, matches, demo: data.demo };
   validate(next);
+  const existing = new Set(data.matches.map((m) => m.id));
+  const added = matches.filter((m) => !m.score && !existing.has(m.id));
   data = next;
   save();
+  for (const match of added)
+    notify(match).catch(() => console.warn("Error en el envío de avisos"));
   res.json({});
 });
 app.post("/api/reset", (req, res) => {
