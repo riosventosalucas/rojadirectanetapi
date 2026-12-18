@@ -57,23 +57,65 @@ app.use(async (req, res, next) => {
   req.sid = req.fromPages
     ? req.get("Authorization")?.match(/^Bearer ([a-f0-9]{48})$/)?.[1] || ""
     : req.headers.cookie?.match(/(?:^|; *)rd=([a-f0-9]+)/)?.[1] || "";
-  req.user = req.sid
-    ? await db.get(
-        "SELECT u.*, p.pid AS needsProfile FROM sessions s JOIN users u ON s.email=u.email LEFT JOIN pending p ON u.pid=p.pid WHERE s.id=? AND s.expires>?",
-        req.sid,
-        Date.now(),
-      )
-    : null;
+  req.user = await readSession(db, req.sid);
   next();
 });
 const notify = await setupPush(app, db);
-const admin = (req) =>
+const readSession = (tx, sid) =>
+  sid
+    ? tx.get(
+        "SELECT u.*, p.pid AS needsProfile, f.must_change FROM sessions s JOIN users u ON s.email=u.email LEFT JOIN pending p ON u.pid=p.pid LEFT JOIN account_flags f ON u.pid=f.pid WHERE s.id=? AND s.expires>? AND COALESCE(f.disabled,0)=0",
+        sid,
+        Date.now(),
+      )
+    : null;
+async function requireAdmin(tx, req) {
+  const actor = await readSession(tx, req.sid);
   check(
-    req.user?.admin && !req.user.needsProfile,
+    actor?.admin && !actor.needsProfile && !actor.must_change,
     "Ingresá como administrador",
     403,
   );
-const user = (tx, email) => tx.get("SELECT * FROM users WHERE email=?", email);
+  return actor;
+}
+const user = (tx, email) =>
+  tx.get(
+    "SELECT u.*,f.disabled,f.must_change FROM users u LEFT JOIN account_flags f ON u.pid=f.pid WHERE u.email=?",
+    email,
+  );
+function validatePassword(password) {
+  check(
+    typeof password === "string" &&
+      password.length >= 8 &&
+      password.length <= 128,
+    "Usá entre 8 y 128 caracteres",
+  );
+}
+function matchesPassword(password, stored) {
+  const [salt, hash] = (stored || "x:").split(":");
+  const result = scryptSync(password, salt, 64);
+  return !!hash && timingSafeEqual(result, Buffer.from(hash, "hex"));
+}
+function hashPassword(password) {
+  const salt = token();
+  return salt + ":" + scryptSync(password, salt, 64).toString("hex");
+}
+function fullName({ firstName, lastName }) {
+  check(
+    [firstName, lastName].every((n) => validName(n) && /\p{L}/u.test(n)),
+    "Ingresá nombre y apellido sin direcciones de correo.",
+  );
+  const name = firstName.trim() + " " + lastName.trim();
+  check(validName(name), "El nombre completo admite hasta 70 caracteres.");
+  return name;
+}
+function checkRevision(req, rev) {
+  check(
+    req.body.rev === rev,
+    "El grupo cambió. Volvé a abrir el formulario.",
+    409,
+  );
+}
 const mail = (v) => {
   const e = String(v || "")
     .trim()
@@ -111,12 +153,20 @@ app.get("/api/state", async (req, res) => {
     ...data,
     rev,
     setup: await setup(db),
+    accountManagement: true,
     me: u
-      ? { needsProfile: !!u.needsProfile, pid: u.pid, admin: !!u.admin }
+      ? {
+          needsProfile: !!u.needsProfile,
+          mustChange: !!u.must_change,
+          pid: u.pid,
+          admin: !!u.admin && !u.must_change,
+        }
       : null,
     users:
-      u?.admin && !u.needsProfile
-        ? await db.all("SELECT pid,admin,hash IS NOT NULL AS active FROM users")
+      u?.admin && !u.needsProfile && !u.must_change
+        ? await db.all(
+            "SELECT u.pid,u.admin,u.hash IS NOT NULL AS active,COALESCE(f.disabled,0) AS disabled,p.team AS pendingTeam FROM users u LEFT JOIN account_flags f ON u.pid=f.pid LEFT JOIN pending p ON u.pid=p.pid",
+          )
         : [],
   });
 });
@@ -134,17 +184,10 @@ app.post(
     const sessionToken = await db.transaction(async (tx) => {
       const { data } = await tx.state(true);
       const u = await user(tx, email);
-      check(
-        typeof password === "string" &&
-          password.length >= 8 &&
-          password.length <= 128,
-        "Usá entre 8 y 128 caracteres",
-      );
+      validatePassword(password);
       if (mode === "login") {
-        const [salt, hash] = (u?.hash || "x:").split(":");
-        const result = scryptSync(password, salt, 64);
         check(
-          hash && timingSafeEqual(result, Buffer.from(hash, "hex")),
+          matchesPassword(password, u?.hash) && !u.disabled,
           "Email o contraseña incorrectos",
           401,
         );
@@ -156,21 +199,20 @@ app.post(
               code === fs.readFileSync("setup.secret", "utf8").trim(),
             "Código de configuración inválido",
           );
-        if (mode === "create") admin(req);
+        if (mode === "create") await requireAdmin(tx, req);
         check(!u, "Ese email ya está registrado");
 
         check(
           !team || (mode === "create" && data.teams.some((t) => t.id === team)),
         );
-        const salt = token(),
-          pid = token();
+        const pid = token();
         const isAdmin =
           mode === "setup" || (mode === "create" && role === "admin");
         await tx.run(
           "INSERT INTO users VALUES(?,?,?,?)",
           email,
           pid,
-          salt + ":" + scryptSync(password, salt, 64).toString("hex"),
+          hashPassword(password),
           Number(isAdmin),
         );
         await tx.run("INSERT INTO pending VALUES(?,?)", pid, team);
@@ -185,33 +227,165 @@ app.post("/api/profile", async (req, res) => {
   check(req.user, "Ingresá para completar tu perfil", 401);
   await db.transaction(async (tx) => {
     const { data } = await tx.state(true);
-    const id = req.user.pid,
+    const actor = await readSession(tx, req.sid);
+    check(
+      actor && !actor.must_change,
+      "Ingresá y actualizá tu contraseña",
+      403,
+    );
+    const id = actor.pid,
       profile = await tx.get("SELECT team FROM pending WHERE pid=?", id);
     check(profile, "El perfil ya está completo", 409);
-    const { firstName, lastName } = req.body;
-    check(
-      [firstName, lastName].every((n) => validName(n) && /\p{L}/u.test(n)),
-      "Ingresá nombre y apellido sin direcciones de correo.",
-    );
-    const name = firstName.trim() + " " + lastName.trim();
-    check(validName(name), "El nombre completo admite hasta 70 caracteres.");
+    const name = fullName(req.body);
     const team = data.teams.some((t) => t.id === profile.team)
       ? profile.team
       : "";
-    data.players.push({ id, name, team });
+    data.players.push({
+      id,
+      name,
+      team,
+      firstName: req.body.firstName.trim(),
+      lastName: req.body.lastName.trim(),
+    });
     await tx.run("DELETE FROM pending WHERE pid=?", id);
     await tx.save(data);
   });
   res.json({});
 });
+app.put("/api/profile", async (req, res) => {
+  await db.transaction(async (tx) => {
+    const { data, rev } = await tx.state(true);
+    const actor = await readSession(tx, req.sid);
+    check(
+      actor && !actor.needsProfile && !actor.must_change,
+      "Ingresá para editar tu perfil",
+      401,
+    );
+    checkRevision(req, rev);
+    const p = data.players.find((p) => p.id === actor.pid);
+    check(p, "Perfil inexistente", 404);
+    p.name = fullName(req.body);
+    p.firstName = req.body.firstName.trim();
+    p.lastName = req.body.lastName.trim();
+    await tx.save(data);
+  });
+  res.json({});
+});
+
+const passwordLimit = rateLimit({ windowMs: 60000, limit: 12 });
+app.put("/api/password", passwordLimit, async (req, res) => {
+  await db.transaction(async (tx) => {
+    await tx.state(true);
+    const actor = await readSession(tx, req.sid);
+    check(actor, "Volvé a ingresar", 401);
+    const { currentPassword, password } = req.body;
+    validatePassword(password);
+    check(
+      typeof currentPassword === "string" &&
+        currentPassword.length <= 128 &&
+        matchesPassword(currentPassword, actor.hash),
+      "La contraseña actual es incorrecta",
+      403,
+    );
+    check(password !== currentPassword, "Elegí una contraseña distinta");
+    await tx.run(
+      "UPDATE users SET hash=? WHERE pid=?",
+      hashPassword(password),
+      actor.pid,
+    );
+    await tx.run(
+      "UPDATE account_flags SET must_change=0 WHERE pid=?",
+      actor.pid,
+    );
+    await tx.run(
+      "DELETE FROM sessions WHERE email=? AND id<>?",
+      actor.email,
+      req.sid,
+    );
+  });
+  res.json({});
+});
+
+app.put("/api/users/:pid", passwordLimit, async (req, res) => {
+  await db.transaction(async (tx) => {
+    const { data, rev } = await tx.state(true);
+    const actor = await requireAdmin(tx, req);
+    checkRevision(req, rev);
+    const id = req.params.pid;
+    const target = await tx.get(
+      "SELECT u.*,f.disabled,f.must_change FROM users u LEFT JOIN account_flags f ON u.pid=f.pid WHERE u.pid=? AND u.hash IS NOT NULL",
+      id,
+    );
+    check(target, "Cuenta inexistente", 404);
+    const { team, role, disabled, password } = req.body;
+    let mustChange = Number(target.must_change || 0);
+    if (password !== undefined) {
+      check(id !== actor.pid, "Cambiá tu contraseña desde Mi cuenta");
+      validatePassword(password);
+      check(
+        !matchesPassword(password, target.hash),
+        "Elegí una contraseña temporal distinta",
+      );
+      await tx.run(
+        "UPDATE users SET hash=? WHERE pid=?",
+        hashPassword(password),
+        id,
+      );
+      mustChange = 1;
+    } else {
+      check(
+        ["player", "admin"].includes(role) && typeof disabled === "boolean",
+      );
+      const isAdmin = role === "admin";
+      check(
+        actor.pid !== id || (isAdmin && !disabled),
+        "No podés quitarte el rol de administrador ni deshabilitar tu cuenta",
+        403,
+      );
+      check(
+        team === "" || data.teams.some((t) => t.id === team),
+        "Equipo inexistente",
+      );
+      const p = data.players.find((p) => p.id === id);
+      if (p) {
+        p.name = fullName(req.body);
+        p.firstName = req.body.firstName.trim();
+        p.lastName = req.body.lastName.trim();
+        p.team = team;
+      } else await tx.run("UPDATE pending SET team=? WHERE pid=?", team, id);
+      await tx.run("UPDATE users SET admin=? WHERE pid=?", Number(isAdmin), id);
+      if (disabled || isAdmin !== !!target.admin)
+        await tx.run("DELETE FROM sessions WHERE email=?", target.email);
+    }
+    if (password !== undefined)
+      await tx.run("DELETE FROM sessions WHERE email=?", target.email);
+    await tx.run("DELETE FROM account_flags WHERE pid=?", id);
+    await tx.run(
+      "INSERT INTO account_flags (pid,disabled,must_change) VALUES (?,?,?)",
+      id,
+      password !== undefined ? Number(target.disabled || 0) : Number(disabled),
+      mustChange,
+    );
+    await tx.save(data);
+  });
+  res.json({});
+});
+
 app.post("/api/attendance", async (req, res) => {
   await db.transaction(async (tx) => {
     const { data } = await tx.state(true);
     const { id, email, going } = req.body,
       m = data.matches.find((m) => m.id === id),
-      u = req.user || (await user(tx, mail(email)));
+      u = req.user
+        ? await readSession(tx, req.sid)
+        : await user(tx, mail(email));
     check(m && !m.score, "Partido cerrado o inexistente");
     check(u, "Email sin registrar. Creá tu cuenta primero.");
+    check(
+      !u.disabled && !u.must_change,
+      "Cuenta inactiva o con cambio de contraseña pendiente",
+      403,
+    );
     check(
       !(await tx.get("SELECT pid FROM pending WHERE pid=?", u.pid)),
       "Ingresá y completá tu nombre y apellido antes de confirmar.",
@@ -309,14 +483,10 @@ function validate(d, data) {
   }
 }
 app.put("/api/state", async (req, res) => {
-  admin(req);
   const added = await db.transaction(async (tx) => {
     const { data, rev } = await tx.state(true);
-    check(
-      req.body.rev === rev,
-      "El grupo cambió. Volvé a abrir el formulario.",
-      409,
-    );
+    await requireAdmin(tx, req);
+    checkRevision(req, rev);
     const { teams, players, cups, matches } = req.body;
     const next = { teams, players, cups, matches, demo: data.demo };
     validate(next, data);
@@ -329,9 +499,9 @@ app.put("/api/state", async (req, res) => {
   res.json({});
 });
 app.post("/api/reset", async (req, res) => {
-  admin(req);
   await db.transaction(async (tx) => {
     const { data, rev } = await tx.state(true);
+    await requireAdmin(tx, req);
     check(data.demo && req.body.rev === rev);
     await tx.run("DELETE FROM users WHERE hash IS NULL");
     await tx.save({

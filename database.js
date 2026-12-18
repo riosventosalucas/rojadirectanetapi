@@ -6,6 +6,8 @@ import { seed } from "./seed.js";
 const schema = {
   users:
     "email VARCHAR(254) PRIMARY KEY, pid VARCHAR(64) UNIQUE NOT NULL, hash VARCHAR(200), admin INTEGER NOT NULL",
+  account_flags:
+    "pid VARCHAR(64) PRIMARY KEY, disabled INTEGER NOT NULL, must_change INTEGER NOT NULL",
   pending: "pid VARCHAR(64) PRIMARY KEY, team VARCHAR(64)",
   sessions:
     "id VARCHAR(64) PRIMARY KEY, email VARCHAR(254) NOT NULL, expires BIGINT NOT NULL",

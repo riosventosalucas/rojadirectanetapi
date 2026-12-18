@@ -127,6 +127,16 @@ Abrí [la aplicación](http://localhost:5173). Vite reenvía las llamadas a la A
 5. Compartí el enlace del partido. En **Confirmar asistencia** se ingresa el correo registrado y se elige ir o cancelar. Podés probar con `p8@example.com` en el partido inicial. La cuota se calcula en pesos argentinos con hasta dos decimales. El grupo se actualiza cada 15 segundos.
 6. En el detalle del partido revisá los presentes antes de cargar el resultado. Los goles y pases de gol individuales son opcionales. Las presencias cuentan partidos finalizados.
 
+## Perfiles y permisos
+
+En **Mi cuenta → Editar mi perfil** cada integrante puede actualizar nombre y apellido. En **Cambiar contraseña** debe ingresar su clave actual. El cambio cierra sus otras sesiones.
+
+En **Mi cuenta → Usuarios y roles** los administradores pueden buscar por nombre o por el identificador corto del perfil, cambiar el equipo y el rol, deshabilitar o reactivar una cuenta y establecer una contraseña temporal. El titular debe cambiarla al ingresar. Comunicá la clave temporal en privado. Los correos quedan fuera del listado. Una cuenta pendiente completa su nombre al ingresar.
+
+Los cambios de rol cierran las sesiones afectadas. Una cuenta deshabilitada no puede iniciar sesión ni responder por correo. Sus estadísticas y asistencias históricas se conservan. Ningún administrador puede deshabilitarse ni quitarse el rol a sí mismo.
+
+La API crea automáticamente la tabla `account_flags` al iniciar. Los cambios se envían con PUT a `/api/profile`, `/api/password` y `/api/users/:pid`. El frontend muestra las herramientas de edición cuando el servidor anuncia la función en `/api/state`.
+
 ## Acceso y datos
 
 El tablero, los nombres y las estadísticas son públicos. La asistencia por correo permite responder por otra persona si se conoce su dirección. No se envían correos ni se comprueba la titularidad del email. El registro está abierto. Las cuentas reciben sesiones de siete días mediante cookies HttpOnly. Los correos se conservan en la base privada de la API. El estado de la aplicación omite los correos para todos los roles. Si el administrador da de alta una cuenta, su titular completará el nombre y apellido al iniciar sesión. Con sesión iniciada, la asistencia se confirma directamente.

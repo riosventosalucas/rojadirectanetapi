@@ -19,7 +19,7 @@ try {
         .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")
         .get(table);
       if (!exists) {
-        if (table === "pending") continue;
+        if (table === "pending" || table === "account_flags") continue;
         throw Error("Falta la tabla " + table);
       }
       const rows = source.prepare("SELECT * FROM " + table).all();
