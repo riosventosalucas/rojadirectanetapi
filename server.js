@@ -18,10 +18,14 @@ if ((await setup(db)) && !fs.existsSync("setup.secret"))
 if (process.env.TRUST_PROXY)
   app.set("trust proxy", Number(process.env.TRUST_PROXY));
 // La PWA de Pages usa una sesión por pestaña para evitar depender de cookies de terceros.
-const pagesOrigin = "https://riosventosalucas.github.io";
+const pagesOrigins = new Set([
+  "https://riosventosalucas.github.io",
+  "https://rojadirectanet.github.io",
+]);
 app.use("/api", (req, res, next) => {
   res.vary("Origin");
-  req.fromPages = req.get("Origin") === pagesOrigin;
+  const pagesOrigin = req.get("Origin");
+  req.fromPages = pagesOrigins.has(pagesOrigin);
   if (req.fromPages) {
     res.set({
       "Access-Control-Allow-Origin": pagesOrigin,
