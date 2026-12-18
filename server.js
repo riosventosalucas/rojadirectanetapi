@@ -17,6 +17,23 @@ if ((await setup(db)) && !fs.existsSync("setup.secret"))
   fs.writeFileSync("setup.secret", token(), { mode: 0o600, flag: "wx" });
 if (process.env.TRUST_PROXY)
   app.set("trust proxy", Number(process.env.TRUST_PROXY));
+// La PWA de Pages usa una sesión por pestaña para evitar depender de cookies de terceros.
+const pagesOrigin = "https://riosventosalucas.github.io";
+app.use("/api", (req, res, next) => {
+  res.vary("Origin");
+  req.fromPages = req.get("Origin") === pagesOrigin;
+  if (req.fromPages) {
+    res.set({
+      "Access-Control-Allow-Origin": pagesOrigin,
+      "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
+      "Access-Control-Allow-Headers": "Authorization, Content-Type",
+      "Access-Control-Max-Age": "600",
+      "Cache-Control": "no-store",
+    });
+    if (req.method === "OPTIONS") return res.sendStatus(204);
+  }
+  next();
+});
 app.get("/api/health", async (req, res) => {
   await db.get("SELECT 1");
   res.json({ ok: true });
@@ -33,7 +50,9 @@ app.use(async (req, res, next) => {
   res.set("Cache-Control", "no-store");
   if (req.method !== "GET" && !req.is("application/json"))
     return res.sendStatus(415);
-  req.sid = req.headers.cookie?.match(/(?:^|; *)rd=([a-f0-9]+)/)?.[1] || "";
+  req.sid = req.fromPages
+    ? req.get("Authorization")?.match(/^Bearer ([a-f0-9]{48})$/)?.[1] || ""
+    : req.headers.cookie?.match(/(?:^|; *)rd=([a-f0-9]+)/)?.[1] || "";
   req.user = req.sid
     ? await db.get(
         "SELECT u.*, p.pid AS needsProfile FROM sessions s JOIN users u ON s.email=u.email LEFT JOIN pending p ON u.pid=p.pid WHERE s.id=? AND s.expires>?",
@@ -63,7 +82,7 @@ const mail = (v) => {
 };
 const validName = (n) =>
   typeof n === "string" && n.trim() && !n.includes("@") && n.length <= 70;
-async function session(tx, res, email) {
+async function session(tx, res, email, fromPages) {
   const sid = token(),
     age = 7 * 86400000;
   await tx.run("DELETE FROM sessions WHERE expires<=?", Date.now());
@@ -73,6 +92,7 @@ async function session(tx, res, email) {
     email,
     Date.now() + age,
   );
+  if (fromPages) return sid;
   res.cookie("rd", sid, {
     httpOnly: true,
     sameSite: "lax",
@@ -98,7 +118,8 @@ app.get("/api/state", async (req, res) => {
 });
 app.post("/api/logout", async (req, res) => {
   await db.run("DELETE FROM sessions WHERE id=?", req.sid);
-  res.clearCookie("rd").json({});
+  if (!req.fromPages) res.clearCookie("rd");
+  res.json({});
 });
 app.post(
   "/api/auth",
@@ -106,7 +127,7 @@ app.post(
   async (req, res) => {
     const { mode, password, code, team = "", role } = req.body,
       email = mail(req.body.email);
-    await db.transaction(async (tx) => {
+    const sessionToken = await db.transaction(async (tx) => {
       const { data } = await tx.state(true);
       const u = await user(tx, email);
       check(
@@ -150,10 +171,10 @@ app.post(
         );
         await tx.run("INSERT INTO pending VALUES(?,?)", pid, team);
       }
-      if (mode !== "create") await session(tx, res, email);
+      if (mode !== "create") return session(tx, res, email, req.fromPages);
     });
     if (mode === "setup") fs.rmSync("setup.secret", { force: true });
-    res.json({});
+    res.json(sessionToken ? { token: sessionToken } : {});
   },
 );
 app.post("/api/profile", async (req, res) => {
